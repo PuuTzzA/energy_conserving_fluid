@@ -26,6 +26,7 @@ from .advection import (
     viscous_laplacian_3d,
 )
 from .dec import BoundarySpec3D, DECOperators3D, build_dec_operators_3d
+from .gpu_solver import GPUSaddlePointSolverCache3D
 from .integrators import (
     HybridLinearIntegrator3D,
     ImplicitMidpointIntegrator3D,
@@ -34,6 +35,13 @@ from .integrators import (
     adaptive_cfl_dt_3d,
 )
 from .mesh import SimplicialMesh3D, from_tets, make_bcc_tet_mesh
+from .scalar_transport import (
+    TetScalarAdvector3D,
+    reconstruct_tet_vorticity,
+    sample_voxel_field_to_tets,
+    sample_voxel_velocity_to_fluxes,
+    tet_metrics,
+)
 from .solvers import SaddlePointSolverCache3D, project_div_free_3d
 from .transport import (
     advect_particles_rk4,
@@ -60,7 +68,13 @@ __all__ = [
     "advection_diag_jacobian_3d",
     "advection_full_jacobian_3d",
     "SaddlePointSolverCache3D",
+    "GPUSaddlePointSolverCache3D",
     "project_div_free_3d",
+    "TetScalarAdvector3D",
+    "reconstruct_tet_vorticity",
+    "sample_voxel_field_to_tets",
+    "sample_voxel_velocity_to_fluxes",
+    "tet_metrics",
     "StepResult",
     "ImplicitMidpointIntegrator3D",
     "VariationalTrapezoidalIntegrator3D",

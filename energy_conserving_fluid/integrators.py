@@ -346,6 +346,89 @@ class _SimplicialStepFn(torch.autograd.Function):
         P_init_np: Optional[np.ndarray],
         diagnostics_out: dict,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        nu_val = float(nu_tensor.detach().cpu().item())
+        h_val = float(h_tensor.detach().cpu().item())
+        if nu_val < 0.0:
+            raise ValueError(f"Viscosity nu must be non-negative, got {nu_val}.")
+        if h_val <= 0.0:
+            raise ValueError(f"Time step h must be strictly positive, got {h_val}.")
+
+        use_gpu = (
+            hasattr(cache, "solve_nonlinear_forward_gpu")
+            and fluxes_n.device.type == cache.device.type
+            and solver_mode in ("auto", "const_A", "gpu_const_A", "full_newton")
+        )
+        if use_gpu and fluxes_n.shape == (ops.mesh.n_faces,):
+            bf_gpu = None if body_force is None else body_force.detach()
+            P_init_gpu = (
+                None
+                if P_init_np is None
+                else torch.as_tensor(P_init_np, dtype=torch.float64, device=cache.device)
+            )
+            if scheme in ("midpoint", "variational"):
+                ok_gpu, F_next_g, P_mult_g, iters, res_inf, div_inf, solver_used = (
+                    cache.solve_nonlinear_forward_gpu(
+                        scheme=scheme,
+                        F_n=fluxes_n.detach(),
+                        P_init=P_init_gpu,
+                        h=h_val,
+                        nu=nu_val,
+                        tol=tol,
+                        max_iters=max_iters,
+                        body_force=bf_gpu,
+                    )
+                )
+            elif scheme == "hybrid":
+                ok_gpu, F_next_g, P_mult_g, iters, res_inf, div_inf, solver_used = (
+                    cache.solve_hybrid_forward_gpu(
+                        F_n=fluxes_n.detach(),
+                        h=h_val,
+                        nu=nu_val,
+                        tol=tol,
+                        body_force=bf_gpu,
+                    )
+                )
+            else:
+                ok_gpu = False
+
+            if ok_gpu:
+                diagnostics_out["newton_iters"] = iters
+                diagnostics_out["residual_inf"] = res_inf
+                diagnostics_out["div_inf"] = div_inf
+                diagnostics_out["solver_used"] = solver_used
+
+                ctx.ops = ops
+                ctx.cache = cache
+                ctx.scheme = scheme
+                ctx.adjoint_mode = adjoint_mode
+                ctx.adjoint_tol = adjoint_tol
+                ctx.use_gpu = True
+                ctx.save_for_backward(
+                    fluxes_n.detach().to(device=cache.device, dtype=torch.float64),
+                    F_next_g.detach(),
+                )
+                ctx.F_n_np = None
+                ctx.F_next_np = None
+                ctx.nu_val = nu_val
+                ctx.h_val = h_val
+                ctx.flux_meta = (fluxes_n.dtype, fluxes_n.device)
+                ctx.body_meta = (
+                    None if body_force is None else (body_force.dtype, body_force.device)
+                )
+                ctx.nu_meta = (nu_tensor.shape, nu_tensor.dtype, nu_tensor.device)
+                ctx.h_meta = (h_tensor.shape, h_tensor.dtype, h_tensor.device)
+
+                return (
+                    F_next_g.detach().to(dtype=fluxes_n.dtype, device=fluxes_n.device),
+                    P_mult_g.detach().to(dtype=fluxes_n.dtype, device=fluxes_n.device),
+                )
+            if ops.mesh.n_tets > 15_000:
+                raise RuntimeError(
+                    f"GPU simplicial {scheme} integrator failed to converge on large mesh "
+                    f"(n_tets={ops.mesh.n_tets}, h={h_val}, nu={nu_val}, res_inf={res_inf:.3e} > tol={tol:.3e}). "
+                    f"Reduce step size h or velocity CFL."
+                )
+
         F_n_np = to_numpy_f64(fluxes_n)
         if F_n_np.shape != (ops.mesh.n_faces,):
             raise ValueError(
@@ -360,13 +443,6 @@ class _SimplicialStepFn(torch.autograd.Function):
                     f"Expected body_force shape ({ops.mesh.n_faces},), "
                     f"got {body_force_np.shape}."
                 )
-
-        nu_val = float(nu_tensor.detach().cpu().item())
-        h_val = float(h_tensor.detach().cpu().item())
-        if nu_val < 0.0:
-            raise ValueError(f"Viscosity nu must be non-negative, got {nu_val}.")
-        if h_val <= 0.0:
-            raise ValueError(f"Time step h must be strictly positive, got {h_val}.")
 
         if P_init_np is None:
             P_start = np.zeros(ops.mesh.n_tets, dtype=np.float64)
@@ -414,6 +490,9 @@ class _SimplicialStepFn(torch.autograd.Function):
         ctx.scheme = scheme
         ctx.adjoint_mode = adjoint_mode
         ctx.adjoint_tol = adjoint_tol
+        ctx.use_gpu = False
+        ctx.F_n_gpu = None
+        ctx.F_next_gpu = None
         ctx.F_n_np = F_n_np
         ctx.F_next_np = F_next_np
         ctx.nu_val = nu_val
@@ -438,12 +517,88 @@ class _SimplicialStepFn(torch.autograd.Function):
         ops: DECOperators3D = ctx.ops
         cache: SaddlePointSolverCache3D = ctx.cache
         scheme: str = ctx.scheme
+        nu_val: float = ctx.nu_val
+        h_val: float = ctx.h_val
+
+        # Fast matrix-free GPU IFT adjoint path
+        if getattr(ctx, "use_gpu", False) and hasattr(cache, "solve_adjoint_gpu") and ctx.adjoint_mode != "direct":
+            F_n_g, F_next_g = ctx.saved_tensors
+            F_bar_g = 0.5 * (F_n_g + F_next_g)
+            ok_adj, lam_full = cache.solve_adjoint_gpu(
+                scheme=scheme,
+                F_n=F_n_g,
+                F_next=F_next_g,
+                grad_F_next=grad_F_next,
+                grad_P_mult=grad_P_mult,
+                h=h_val,
+                nu=nu_val,
+                tol=ctx.adjoint_tol,
+            )
+            if ok_adj:
+                from .advection import viscous_laplacian_3d
+
+                grad_F_n = None
+                if ctx.needs_input_grad[0]:
+                    g_fn = lam_full / h_val
+                    if scheme == "midpoint":
+                        g_fn = g_fn - 0.5 * cache.advection_vjp_gpu(F_bar_g, lam_full)
+                    elif scheme == "variational":
+                        g_fn = g_fn - 0.5 * cache.advection_vjp_gpu(F_n_g, lam_full)
+                    elif scheme == "hybrid":
+                        g_fn = (
+                            g_fn
+                            - 0.5 * cache.advection_vjp_gpu(F_n_g, lam_full, include_vorticity_term=False)
+                            - cache.advection_vorticity_vjp_gpu(F_bar_g, lam_full)
+                        )
+                    if nu_val > 0.0:
+                        # L_visc^T @ lam = *2 * L_visc(*2^{-1} lam)
+                        g_fn = g_fn - 0.5 * nu_val * (
+                            cache.star2_t * viscous_laplacian_3d(ops, cache.star2_inv_t * lam_full)
+                        )
+                    flux_dtype, flux_device = ctx.flux_meta
+                    grad_F_n = g_fn.to(dtype=flux_dtype, device=flux_device)
+
+                grad_body_force = None
+                if ctx.body_meta is not None and ctx.needs_input_grad[1]:
+                    body_dtype, body_device = ctx.body_meta
+                    grad_body_force = lam_full.to(dtype=body_dtype, device=body_device)
+
+                grad_nu = None
+                if ctx.needs_input_grad[2]:
+                    visc_bar = viscous_laplacian_3d(ops, F_bar_g)
+                    grad_nu_scalar = -float(torch.dot(lam_full, visc_bar).item())
+                    nu_shape, nu_dtype, nu_device = ctx.nu_meta
+                    grad_nu = torch.full(nu_shape, grad_nu_scalar, dtype=nu_dtype, device=nu_device)
+
+                grad_h = None
+                if ctx.needs_input_grad[3]:
+                    grad_h_scalar = float(torch.dot(lam_full, F_next_g - F_n_g).item()) / (h_val * h_val)
+                    h_shape, h_dtype, h_device = ctx.h_meta
+                    grad_h = torch.full(h_shape, grad_h_scalar, dtype=h_dtype, device=h_device)
+
+                return (
+                    grad_F_n,
+                    grad_body_force,
+                    grad_nu,
+                    grad_h,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            # Fall through to CPU if GPU adjoint failed to converge
+            ctx.F_n_np = to_numpy_f64(F_n_g)
+            ctx.F_next_np = to_numpy_f64(F_next_g)
 
         F_n_np: np.ndarray = ctx.F_n_np
         F_next_np: np.ndarray = ctx.F_next_np
         F_bar_np = 0.5 * (F_n_np + F_next_np)
-        nu_val: float = ctx.nu_val
-        h_val: float = ctx.h_val
 
         ff = ops.free_faces
         pf = ops.free_pressure_tets

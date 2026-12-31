@@ -506,19 +506,26 @@ class _ProjectDivFreeFn(torch.autograd.Function):
         fluxes: torch.Tensor,
         cache: SaddlePointSolverCache3D,
     ) -> torch.Tensor:
-        fluxes_np = to_numpy_f64(fluxes)
-        projected_np = cache.project_div_free_np(fluxes_np)
         ctx.cache = cache
         ctx.ref_dtype = fluxes.dtype
         ctx.ref_device = fluxes.device
+        if hasattr(cache, "project_div_free_gpu") and fluxes.device.type == cache.device.type:
+            projected = cache.project_div_free_gpu(fluxes.detach())
+            return projected.to(dtype=fluxes.dtype, device=fluxes.device)
+        fluxes_np = to_numpy_f64(fluxes)
+        projected_np = cache.project_div_free_np(fluxes_np)
         return from_numpy_like(projected_np, fluxes)
 
     @staticmethod
     def backward(ctx, grad_output: Optional[torch.Tensor]):
         if grad_output is None:
             return None, None
+        cache = ctx.cache
+        if hasattr(cache, "project_div_free_vjp_gpu") and grad_output.device.type == cache.device.type:
+            grad_in = cache.project_div_free_vjp_gpu(grad_output.detach())
+            return grad_in.to(dtype=ctx.ref_dtype, device=ctx.ref_device), None
         grad_out_np = to_numpy_f64(grad_output)
-        grad_in_np = ctx.cache.project_div_free_vjp_np(grad_out_np)
+        grad_in_np = cache.project_div_free_vjp_np(grad_out_np)
         grad_in = torch.as_tensor(
             grad_in_np, dtype=ctx.ref_dtype, device=ctx.ref_device
         )
